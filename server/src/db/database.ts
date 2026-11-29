@@ -1,235 +1,438 @@
-import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
+import pg from "pg";
 import { config } from "../config.js";
 
 /**
- * SQLite (módulo nativo node:sqlite, sin dependencias nativas que compilar).
- * Las migraciones son incrementales y se registran en la tabla schema_migrations.
+ * Capa de acceso a Postgres.
+ *  - Producción: Postgres gestionado (Neon) mediante `pg` y DATABASE_URL.
+ *  - Desarrollo y pruebas: PGlite (Postgres compilado a WebAssembly, sin instalar nada),
+ *    guardado fuera del proyecto (config.pgliteDir) o en memoria ("memory://").
+ *
+ * El resto de la app solo usa `db.all/get/run/insert` y `tx()`. Las consultas se escriben con
+ * placeholders "?" y aquí se convierten a $1, $2… Dentro de `tx()` todas las consultas usan la
+ * misma conexión (AsyncLocalStorage), así que los servicios no necesitan recibir el cliente.
  */
-const MIGRATIONS: string[] = [
-  /* 1: esquema inicial */ `
+
+export type Row = Record<string, any>;
+export type Param = string | number | boolean | null | undefined | Uint8Array | Date;
+
+interface Exec {
+  query(sql: string, params: unknown[]): Promise<{ rows: Row[]; rowCount: number }>;
+  exec(sql: string): Promise<void>;
+}
+interface Driver extends Exec {
+  transaction<T>(fn: (e: Exec) => Promise<T>): Promise<T>;
+  close(): Promise<void>;
+}
+
+// ───────────────────────────── Tipos devueltos ─────────────────────────────
+// COUNT/SUM devuelven bigint y AVG numeric: se convierten a number. Las fechas se devuelven como
+// texto ISO-8601 (UTC con "Z") y los DATE como "YYYY-MM-DD", igual en ambos motores.
+const toNumber = (v: string) => (v === null ? null : Number(v));
+const toIso = (v: string) => {
+  if (v === null) return null;
+  const s = v.replace(" ", "T").replace(/([+-]\d{2})$/, "$1:00");
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? v : d.toISOString();
+};
+const asText = (v: string) => v;
+const OID = { INT8: 20, NUMERIC: 1700, DATE: 1082, TIMESTAMP: 1114, TIMESTAMPTZ: 1184 };
+
+/** Convierte "?" en "$1, $2…" fuera de literales entre comillas simples. */
+export function toPg(sql: string): string {
+  let out = "", n = 0, inStr = false;
+  for (const c of sql) {
+    if (c === "'") inStr = !inStr;
+    out += c === "?" && !inStr ? `$${++n}` : c;
+  }
+  return out;
+}
+
+const normParams = (params: Param[]) => params.map((p) => (p === undefined ? null : p));
+
+// ───────────────────────────── Motores ─────────────────────────────
+function pgDriver(url: string): Driver {
+  pg.types.setTypeParser(OID.INT8, toNumber);
+  pg.types.setTypeParser(OID.NUMERIC, toNumber);
+  pg.types.setTypeParser(OID.DATE, asText);
+  pg.types.setTypeParser(OID.TIMESTAMPTZ, toIso);
+  pg.types.setTypeParser(OID.TIMESTAMP, toIso);
+  const pool = new pg.Pool({ connectionString: url, max: Number(process.env.DB_POOL_MAX ?? 5), idleTimeoutMillis: 10_000 });
+  const wrap = (c: pg.Pool | pg.PoolClient): Exec => ({
+    async query(sql, params) {
+      const r = await c.query(sql, params as unknown[]);
+      return { rows: r.rows, rowCount: r.rowCount ?? 0 };
+    },
+    async exec(sql) {
+      await c.query(sql);
+    },
+  });
+  const base = wrap(pool);
+  return {
+    ...base,
+    async transaction(fn) {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const out = await fn(wrap(client));
+        await client.query("COMMIT");
+        return out;
+      } catch (e) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw e;
+      } finally {
+        client.release();
+      }
+    },
+    close: () => pool.end(),
+  };
+}
+
+async function pgliteDriver(dir: string): Promise<Driver> {
+  const { PGlite } = await import("@electric-sql/pglite");
+  if (!dir.startsWith("memory://")) fs.mkdirSync(dir, { recursive: true });
+  const lite = await PGlite.create(dir, {
+    parsers: { [OID.INT8]: toNumber, [OID.NUMERIC]: toNumber, [OID.DATE]: asText, [OID.TIMESTAMPTZ]: toIso, [OID.TIMESTAMP]: toIso },
+  });
+  // PGlite tiene una sola conexión: se serializan las operaciones para que una transacción
+  // en curso nunca se mezcle con consultas de otra petición.
+  let chain: Promise<unknown> = Promise.resolve();
+  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
+    const p = chain.then(fn, fn);
+    chain = p.catch(() => {});
+    return p;
+  };
+  type Q = { query: (s: string, p?: unknown[]) => Promise<{ rows: unknown[]; affectedRows?: number }>; exec: (s: string) => Promise<unknown> };
+  const wrap = (c: Q): Exec => ({
+    async query(sql, params) {
+      const r = await c.query(sql, params);
+      return { rows: r.rows as Row[], rowCount: r.affectedRows ?? r.rows.length };
+    },
+    async exec(sql) {
+      await c.exec(sql);
+    },
+  });
+  const base = wrap(lite as unknown as Q);
+  return {
+    query: (sql, params) => serial(() => base.query(sql, params)),
+    exec: (sql) => serial(() => base.exec(sql)),
+    transaction: (fn) => serial(() => lite.transaction((t) => fn(wrap(t as unknown as Q)))),
+    close: () => lite.close(),
+  };
+}
+
+// ───────────────────────────── Migraciones ─────────────────────────────
+const ts = "timestamptz NOT NULL DEFAULT now()";
+const id = "integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY";
+const userFk = "integer NOT NULL REFERENCES users(id) ON DELETE CASCADE";
+
+export const MIGRATIONS: string[] = [
+  /* 1: esquema inicial (traducción del esquema SQLite + zona horaria del usuario) */ `
   CREATE TABLE users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    password_hash TEXT NOT NULL,
-    name TEXT NOT NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    id ${id},
+    email text NOT NULL,
+    password_hash text NOT NULL,
+    name text NOT NULL,
+    created_at ${ts}
   );
+  CREATE UNIQUE INDEX users_email_unique ON users (lower(email));
 
   CREATE TABLE profiles (
-    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-    goals TEXT NOT NULL DEFAULT '[]',          -- JSON array
-    interests TEXT NOT NULL DEFAULT '[]',      -- JSON array
-    daily_minutes INTEGER NOT NULL DEFAULT 20,
-    preferred_accent TEXT NOT NULL DEFAULT 'en-US',
-    placement_done INTEGER NOT NULL DEFAULT 0,
-    overall_level TEXT NOT NULL DEFAULT 'A1',
-    reading_level TEXT NOT NULL DEFAULT 'A1',
-    listening_level TEXT NOT NULL DEFAULT 'A1',
-    writing_level TEXT NOT NULL DEFAULT 'A1',
-    speaking_level TEXT NOT NULL DEFAULT 'A1',
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    user_id integer PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    goals text NOT NULL DEFAULT '[]',
+    interests text NOT NULL DEFAULT '[]',
+    daily_minutes integer NOT NULL DEFAULT 20,
+    preferred_accent text NOT NULL DEFAULT 'en-US',
+    timezone text,
+    placement_done integer NOT NULL DEFAULT 0,
+    overall_level text NOT NULL DEFAULT 'A1',
+    reading_level text NOT NULL DEFAULT 'A1',
+    listening_level text NOT NULL DEFAULT 'A1',
+    writing_level text NOT NULL DEFAULT 'A1',
+    speaking_level text NOT NULL DEFAULT 'A1',
+    updated_at ${ts}
   );
 
-  -- Cada actividad realizada (lección, ejercicio, evaluación)
   CREATE TABLE attempts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    module TEXT NOT NULL,          -- reading | listening | writing | speaking | grammar | vocabulary | evaluation
-    skill TEXT NOT NULL,           -- reading | listening | writing | speaking | grammar | vocabulary
-    content_id TEXT NOT NULL,
-    level TEXT NOT NULL,
-    score REAL,                    -- 0..100 (NULL = no evaluable)
-    correct INTEGER NOT NULL DEFAULT 0,
-    total INTEGER NOT NULL DEFAULT 0,
-    duration_sec INTEGER NOT NULL DEFAULT 0,
-    is_assessment INTEGER NOT NULL DEFAULT 0,
-    details TEXT NOT NULL DEFAULT '{}',
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    id ${id},
+    user_id ${userFk},
+    module text NOT NULL,
+    skill text NOT NULL,
+    content_id text NOT NULL,
+    level text NOT NULL,
+    score double precision,
+    correct integer NOT NULL DEFAULT 0,
+    total integer NOT NULL DEFAULT 0,
+    duration_sec integer NOT NULL DEFAULT 0,
+    is_assessment integer NOT NULL DEFAULT 0,
+    details text NOT NULL DEFAULT '{}',
+    created_at ${ts}
   );
   CREATE INDEX idx_attempts_user ON attempts(user_id, created_at);
   CREATE INDEX idx_attempts_skill ON attempts(user_id, skill, level);
 
-  -- Evidencias de dominio para cada conocimiento (tema gramatical o competencia)
   CREATE TABLE mastery_evidence (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    item_type TEXT NOT NULL,       -- grammar | competency
-    item_id TEXT NOT NULL,
-    score REAL NOT NULL,
-    source TEXT NOT NULL,          -- practice | assessment
-    attempt_id INTEGER REFERENCES attempts(id) ON DELETE CASCADE,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    id ${id},
+    user_id ${userFk},
+    item_type text NOT NULL,
+    item_id text NOT NULL,
+    score double precision NOT NULL,
+    source text NOT NULL,
+    attempt_id integer REFERENCES attempts(id) ON DELETE CASCADE,
+    created_at ${ts}
   );
   CREATE INDEX idx_evidence ON mastery_evidence(user_id, item_type, item_id, created_at);
 
   CREATE TABLE mastery (
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    item_type TEXT NOT NULL,
-    item_id TEXT NOT NULL,
-    status TEXT NOT NULL,          -- to_learn | developing | mastered
-    evidence_count INTEGER NOT NULL,
-    recent_avg REAL NOT NULL,
-    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    user_id ${userFk},
+    item_type text NOT NULL,
+    item_id text NOT NULL,
+    status text NOT NULL,
+    evidence_count integer NOT NULL,
+    recent_avg double precision NOT NULL,
+    updated_at ${ts},
     PRIMARY KEY (user_id, item_type, item_id)
   );
 
-  -- Repetición espaciada (SM-2) para vocabulario
   CREATE TABLE vocab_cards (
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    word_id TEXT NOT NULL,
-    ease REAL NOT NULL DEFAULT 2.5,
-    interval_days REAL NOT NULL DEFAULT 0,
-    repetitions INTEGER NOT NULL DEFAULT 0,
-    lapses INTEGER NOT NULL DEFAULT 0,
-    review_count INTEGER NOT NULL DEFAULT 0,
-    correct_count INTEGER NOT NULL DEFAULT 0,
-    due_at TEXT NOT NULL DEFAULT (datetime('now')),
-    last_reviewed TEXT,
+    user_id ${userFk},
+    word_id text NOT NULL,
+    ease double precision NOT NULL DEFAULT 2.5,
+    interval_days double precision NOT NULL DEFAULT 0,
+    repetitions integer NOT NULL DEFAULT 0,
+    lapses integer NOT NULL DEFAULT 0,
+    review_count integer NOT NULL DEFAULT 0,
+    correct_count integer NOT NULL DEFAULT 0,
+    due_at ${ts},
+    last_reviewed timestamptz,
     PRIMARY KEY (user_id, word_id)
   );
 
-  -- Registro de errores para detectar errores recurrentes
   CREATE TABLE error_log (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    skill TEXT NOT NULL,
-    category TEXT NOT NULL,
-    grammar_topic TEXT,
-    original TEXT,
-    correction TEXT,
-    explanation TEXT,
-    attempt_id INTEGER REFERENCES attempts(id) ON DELETE CASCADE,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    id ${id},
+    user_id ${userFk},
+    skill text NOT NULL,
+    category text NOT NULL,
+    grammar_topic text,
+    original text,
+    correction text,
+    explanation text,
+    attempt_id integer REFERENCES attempts(id) ON DELETE CASCADE,
+    created_at ${ts}
   );
   CREATE INDEX idx_errors ON error_log(user_id, category);
 
   CREATE TABLE writing_submissions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    prompt_id TEXT NOT NULL,
-    text TEXT NOT NULL,
-    feedback TEXT,
-    score REAL,
-    attempt_id INTEGER REFERENCES attempts(id) ON DELETE SET NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    id ${id},
+    user_id ${userFk},
+    prompt_id text NOT NULL,
+    text text NOT NULL,
+    feedback text,
+    score double precision,
+    attempt_id integer REFERENCES attempts(id) ON DELETE SET NULL,
+    created_at ${ts}
   );
 
   CREATE TABLE speaking_recordings (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    exercise_id TEXT NOT NULL,
-    target_text TEXT,
-    transcript TEXT,
-    audio BLOB,
-    audio_mime TEXT,
-    metrics TEXT NOT NULL DEFAULT '{}',
-    feedback TEXT,
-    attempt_id INTEGER REFERENCES attempts(id) ON DELETE SET NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    id ${id},
+    user_id ${userFk},
+    exercise_id text NOT NULL,
+    target_text text,
+    transcript text,
+    audio bytea,
+    audio_mime text,
+    metrics text NOT NULL DEFAULT '{}',
+    feedback text,
+    attempt_id integer REFERENCES attempts(id) ON DELETE SET NULL,
+    created_at ${ts}
   );
   CREATE INDEX idx_recordings ON speaking_recordings(user_id, exercise_id);
 
   CREATE TABLE tutor_conversations (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    title TEXT NOT NULL,
-    mode TEXT NOT NULL DEFAULT 'tutor',  -- tutor | roleplay:<scenarioId>
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    id ${id},
+    user_id ${userFk},
+    title text NOT NULL,
+    mode text NOT NULL DEFAULT 'tutor',
+    created_at ${ts}
   );
   CREATE TABLE tutor_messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    conversation_id INTEGER NOT NULL REFERENCES tutor_conversations(id) ON DELETE CASCADE,
-    role TEXT NOT NULL,            -- user | assistant
-    content TEXT NOT NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    id ${id},
+    conversation_id integer NOT NULL REFERENCES tutor_conversations(id) ON DELETE CASCADE,
+    role text NOT NULL,
+    content text NOT NULL,
+    created_at ${ts}
   );
+  CREATE INDEX idx_tutor_messages ON tutor_messages(conversation_id, id);
 
-  -- Exámenes generados (las respuestas correctas nunca se envían al cliente)
   CREATE TABLE exam_sessions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    type TEXT NOT NULL,            -- placement | diagnostic | progress | level
-    level TEXT,
-    spec TEXT NOT NULL,            -- JSON
-    started_at TEXT NOT NULL DEFAULT (datetime('now')),
-    completed_at TEXT
+    id ${id},
+    user_id ${userFk},
+    type text NOT NULL,
+    level text,
+    spec text NOT NULL,
+    started_at ${ts},
+    completed_at timestamptz
   );
 
   CREATE TABLE evaluations (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    session_id INTEGER REFERENCES exam_sessions(id) ON DELETE SET NULL,
-    type TEXT NOT NULL,            -- placement | diagnostic | progress | level | unit
-    level TEXT,
-    score REAL,
-    section_scores TEXT NOT NULL DEFAULT '{}',
-    passed INTEGER,
-    report TEXT NOT NULL DEFAULT '{}',
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    id ${id},
+    user_id ${userFk},
+    session_id integer REFERENCES exam_sessions(id) ON DELETE SET NULL,
+    type text NOT NULL,
+    level text,
+    score double precision,
+    section_scores text NOT NULL DEFAULT '{}',
+    passed integer,
+    report text NOT NULL DEFAULT '{}',
+    created_at ${ts}
   );
   CREATE INDEX idx_evaluations ON evaluations(user_id, type, created_at);
 
   CREATE TABLE certificates (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    level TEXT NOT NULL,
-    evaluation_id INTEGER NOT NULL REFERENCES evaluations(id) ON DELETE CASCADE,
-    code TEXT NOT NULL UNIQUE,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    id ${id},
+    user_id ${userFk},
+    level text NOT NULL,
+    evaluation_id integer NOT NULL REFERENCES evaluations(id) ON DELETE CASCADE,
+    code text NOT NULL UNIQUE,
+    created_at ${ts}
   );
 
   CREATE TABLE level_history (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    skill TEXT NOT NULL,           -- overall | reading | listening | writing | speaking
-    level TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    id ${id},
+    user_id ${userFk},
+    skill text NOT NULL,
+    level text NOT NULL,
+    reason text NOT NULL,
+    created_at ${ts}
   );
 
-  -- Ejercicios personalizados generados a partir de errores recurrentes
   CREATE TABLE custom_exercises (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    category TEXT NOT NULL,
-    payload TEXT NOT NULL,         -- JSON con preguntas
-    completed INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    id ${id},
+    user_id ${userFk},
+    category text NOT NULL,
+    payload text NOT NULL,
+    completed integer NOT NULL DEFAULT 0,
+    created_at ${ts}
   );
+  `,
+
+  /* 2: sin estado en memoria (necesario en hosting serverless) */ `
+  CREATE TABLE vocab_quizzes (
+    id text PRIMARY KEY,
+    user_id ${userFk},
+    level text NOT NULL,
+    questions text NOT NULL,
+    created_at ${ts}
+  );
+  CREATE TABLE dictionary_cache (
+    word text PRIMARY KEY,
+    payload text NOT NULL,
+    created_at ${ts}
+  );
+  CREATE TABLE rate_limits (
+    key text PRIMARY KEY,
+    hits integer NOT NULL,
+    reset_at timestamptz NOT NULL
+  );
+  `,
+
+  /* 3: integración con JACR (outbox transaccional) */ `
+  CREATE TABLE integration_links (
+    user_id integer PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    endpoint text NOT NULL,
+    secret_enc text NOT NULL,
+    status text NOT NULL DEFAULT 'active',
+    created_at ${ts},
+    last_success_at timestamptz,
+    last_error text,
+    last_error_at timestamptz
+  );
+  CREATE TABLE integration_outbox (
+    id text PRIMARY KEY,
+    user_id ${userFk},
+    type text NOT NULL,
+    payload text NOT NULL,
+    dedupe_key text,
+    occurred_at timestamptz NOT NULL,
+    created_at ${ts},
+    attempts integer NOT NULL DEFAULT 0,
+    next_attempt_at ${ts},
+    delivered_at timestamptz,
+    last_error text
+  );
+  CREATE INDEX idx_outbox_pending ON integration_outbox(user_id, next_attempt_at) WHERE delivered_at IS NULL;
+  CREATE INDEX idx_outbox_dedupe ON integration_outbox(user_id, dedupe_key) WHERE delivered_at IS NULL;
   `,
 ];
 
-export const db = new DatabaseSync(config.databasePath);
-db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
-
-function migrate() {
-  db.exec("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')))");
-  const row = db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get() as { v: number | null };
-  const current = row.v ?? 0;
-  for (let i = current; i < MIGRATIONS.length; i++) {
-    db.exec("BEGIN");
-    try {
-      db.exec(MIGRATIONS[i]);
-      db.prepare("INSERT INTO schema_migrations (version) VALUES (?)").run(i + 1);
-      db.exec("COMMIT");
-    } catch (e) {
-      db.exec("ROLLBACK");
-      throw e;
+async function migrate(driver: Driver) {
+  await driver.transaction(async (e) => {
+    // Candado: si varias instancias arrancan a la vez, solo una aplica las migraciones.
+    await e.query("SELECT pg_advisory_xact_lock(727274)", []);
+    await e.exec("CREATE TABLE IF NOT EXISTS schema_migrations (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
+    const { rows } = await e.query("SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations", []);
+    for (let i = Number(rows[0].v); i < MIGRATIONS.length; i++) {
+      await e.exec(MIGRATIONS[i]);
+      await e.query("INSERT INTO schema_migrations (version) VALUES ($1)", [i + 1]);
     }
-  }
+  });
 }
-migrate();
 
-export function tx<T>(fn: () => T): T {
-  db.exec("BEGIN");
-  try {
-    const r = fn();
-    db.exec("COMMIT");
-    return r;
-  } catch (e) {
-    db.exec("ROLLBACK");
+// ───────────────────────────── Inicialización perezosa ─────────────────────────────
+let driverP: Promise<Driver> | null = null;
+function driver(): Promise<Driver> {
+  driverP ??= (async () => {
+    const d = config.databaseUrl ? pgDriver(config.databaseUrl) : await pgliteDriver(config.pgliteDir);
+    await migrate(d);
+    return d;
+  })().catch((e) => {
+    driverP = null; // permite reintentar en la siguiente petición
     throw e;
-  }
+  });
+  return driverP;
+}
+
+const txStore = new AsyncLocalStorage<Exec>();
+async function current(): Promise<Exec> {
+  return txStore.getStore() ?? (await driver());
+}
+
+export const db = {
+  async all<T = Row>(sql: string, ...params: Param[]): Promise<T[]> {
+    return (await (await current()).query(toPg(sql), normParams(params))).rows as T[];
+  },
+  async get<T = Row>(sql: string, ...params: Param[]): Promise<T | undefined> {
+    return (await (await current()).query(toPg(sql), normParams(params))).rows[0] as T | undefined;
+  },
+  /** Ejecuta una sentencia y devuelve las filas afectadas. */
+  async run(sql: string, ...params: Param[]): Promise<number> {
+    return (await (await current()).query(toPg(sql), normParams(params))).rowCount;
+  },
+  /** INSERT que devuelve el id generado. */
+  async insert(sql: string, ...params: Param[]): Promise<number> {
+    const r = await (await current()).query(`${toPg(sql)} RETURNING id`, normParams(params));
+    return Number(r.rows[0].id);
+  },
+};
+
+/** Ejecuta `fn` en una transacción. Las transacciones anidadas se unen a la exterior. */
+export async function tx<T>(fn: () => Promise<T>): Promise<T> {
+  if (txStore.getStore()) return fn();
+  const d = await driver();
+  return d.transaction((e) => txStore.run(e, fn));
+}
+
+/** Espera a que la base de datos esté lista (conexión + migraciones). */
+export async function dbReady(): Promise<void> {
+  await driver();
+}
+
+export async function closeDb(): Promise<void> {
+  if (!driverP) return;
+  const d = await driverP.catch(() => null);
+  driverP = null;
+  await d?.close();
 }
 
 export function json<T>(value: unknown, fallback: T): T {
@@ -238,5 +441,19 @@ export function json<T>(value: unknown, fallback: T): T {
     return JSON.parse(value) as T;
   } catch {
     return fallback;
+  }
+}
+
+/** Fecha local (YYYY-MM-DD) de un instante en una zona horaria IANA. */
+export function dateInZone(d: Date, timeZone: string): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
+}
+
+export function isValidTimezone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
   }
 }

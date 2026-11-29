@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "./api";
 
 export type Level = "A1" | "A2" | "B1" | "B2" | "C1" | "C2";
@@ -9,6 +9,8 @@ export interface Me {
     interests: string[];
     daily_minutes: number;
     preferred_accent: "en-US" | "en-GB" | "en-AU" | "en-IN";
+    timezone: string;
+    timezone_set: boolean;
     placement_done: boolean;
     overall_level: Level;
     reading_level: Level;
@@ -46,6 +48,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     window.addEventListener("ep:unauthorized", onUnauth);
     return () => window.removeEventListener("ep:unauthorized", onUnauth);
   }, [refresh]);
+  // Las rachas, los "minutos de hoy" y los resúmenes se calculan en la zona horaria del usuario:
+  // se toma la del navegador y se guarda en el perfil cuando falta o cambió (por ejemplo, al viajar).
+  const tzSynced = useRef(false);
+  useEffect(() => {
+    if (!me || tzSynced.current) return;
+    tzSynced.current = true;
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (tz && (!me.profile.timezone_set || me.profile.timezone !== tz))
+      api<Me>("/profile", { method: "PUT", body: { timezone: tz } }).then(setMe).catch(() => {});
+  }, [me]);
   const logout = async () => {
     await api("/auth/logout", { method: "POST" }).catch(() => {});
     setMe(null);

@@ -21,20 +21,20 @@ export interface Recommendation {
 
 const SKILL_NAMES: Record<Skill, string> = { reading: "Reading", listening: "Listening", writing: "Writing", speaking: "Speaking" };
 
-export function recommendations(userId: number): Recommendation[] {
-  const p = getProfile(userId);
+export async function recommendations(userId: number): Promise<Recommendation[]> {
+  const p = await getProfile(userId);
   const recs: Recommendation[] = [];
   if (!p.placement_done) {
     return [{ id: "placement", kind: "evaluation", priority: 0, title: "Completa tu diagnóstico inicial", reason: "Necesitamos conocer tu nivel para personalizar tu ruta.", link: "/onboarding" }];
   }
 
   // 1) Repaso espaciado pendiente
-  const vocab = vocabularyStats(userId);
+  const vocab = await vocabularyStats(userId);
   if (vocab.due > 0)
     recs.push({ id: "vocab-due", kind: "review", priority: 1, title: `Repasa ${vocab.due} tarjeta${vocab.due > 1 ? "s" : ""} de vocabulario`, reason: "Repasarlas hoy, justo cuando empiezas a olvidarlas, fortalece la memoria a largo plazo.", link: "/vocabulary/review" });
 
   // 2) Refuerzo gramatical: temas en desarrollo con desempeño reciente bajo
-  const m = masteryMap(userId, "grammar");
+  const m = await masteryMap(userId, "grammar");
   const weak = GRAMMAR.filter((g) => m.get(g.id)?.status === "developing" && (m.get(g.id)?.recent_avg ?? 100) < 70)
     .sort((a, b) => (m.get(a.id)!.recent_avg - m.get(b.id)!.recent_avg));
   for (const g of weak.slice(0, 2))
@@ -48,7 +48,7 @@ export function recommendations(userId: number): Recommendation[] {
   if (next) recs.push({ id: `learn-${next.id}`, kind: "practice", priority: 5, title: `Aprende: ${next.title}`, reason: `Tema pendiente de tu nivel actual (${p.overall_level}).`, link: `/grammar/${next.id}` });
 
   // 4) Errores recurrentes
-  const errs = frequentErrors(userId, 30, 3).filter((e) => e.count >= 3);
+  const errs = (await frequentErrors(userId, 30, 3)).filter((e) => e.count >= 3);
   if (errs[0]) {
     const topic = errs[0].grammar_topic && grammarById.get(errs[0].grammar_topic);
     recs.push({
@@ -60,12 +60,18 @@ export function recommendations(userId: number): Recommendation[] {
   }
 
   // 5) Habilidad más débil o menos practicada → actividad adaptada
-  const stats = SKILLS.map((s) => {
-    const r = db.prepare("SELECT COUNT(*) AS n, AVG(score) AS avg, MAX(created_at) AS last FROM attempts WHERE user_id=? AND skill=? AND created_at >= datetime('now','-14 days')").get(userId, s) as { n: number; avg: number | null; last: string | null };
-    return { skill: s, n: r.n, avg: r.avg ?? 0 };
-  }).sort((a, b) => a.n - b.n || a.avg - b.avg);
+  const stats = (
+    await Promise.all(
+      SKILLS.map(async (s) => {
+        const r = (await db.get<{ n: number; avg: number | null }>(
+          "SELECT COUNT(*) AS n, AVG(score) AS avg FROM attempts WHERE user_id=? AND skill=? AND created_at >= now() - interval '14 days'", userId, s,
+        ))!;
+        return { skill: s, n: r.n, avg: r.avg ?? 0 };
+      }),
+    )
+  ).sort((a, b) => a.n - b.n || a.avg - b.avg);
   for (const s of stats.slice(0, 2)) {
-    const act = nextActivity(userId, s.skill);
+    const act = await nextActivity(userId, s.skill);
     if (act)
       recs.push({
         id: `skill-${s.skill}`, kind: act.reinforcement ? "reinforcement" : "practice", priority: act.reinforcement ? 2 : 4,
@@ -78,26 +84,26 @@ export function recommendations(userId: number): Recommendation[] {
   }
 
   // 6) Examen de nivel
-  const readiness = levelReadiness(userId, p.overall_level);
+  const readiness = await levelReadiness(userId, p.overall_level);
   if (readiness.ready)
     recs.push({ id: "level-exam", kind: "evaluation", priority: 1, title: `¡Listo para el examen de nivel ${p.overall_level}!`, reason: "Cumples los criterios de dominio. Aprueba el examen integral para avanzar de nivel.", link: "/evaluations" });
 
   // 7) Diagnóstico periódico (cada 30 días)
-  const last = db.prepare("SELECT MAX(created_at) AS d FROM evaluations WHERE user_id=? AND type IN ('placement','diagnostic','progress')").get(userId) as { d: string | null };
-  if (!last.d || Date.now() - new Date(last.d.replace(" ", "T") + "Z").getTime() > 30 * 86400000)
+  const last = (await db.get<{ d: string | null }>("SELECT MAX(created_at) AS d FROM evaluations WHERE user_id=? AND type IN ('placement','diagnostic','progress')", userId))!;
+  if (!last.d || Date.now() - new Date(last.d).getTime() > 30 * 86400000)
     recs.push({ id: "diagnostic", kind: "evaluation", priority: 6, title: "Prueba de progreso mensual", reason: "Compara tus resultados con evaluaciones anteriores para medir tu evolución.", link: "/evaluations" });
 
   // 8) Meta diaria
-  const mins = todayMinutes(userId);
+  const mins = await todayMinutes(userId);
   if (mins < p.daily_minutes)
     recs.push({ id: "daily-goal", kind: "goal", priority: 7, title: `Meta diaria: ${mins}/${p.daily_minutes} min`, reason: "Pequeñas sesiones diarias son más efectivas que sesiones largas esporádicas.", link: "/path" });
 
   return recs.sort((a, b) => a.priority - b.priority).slice(0, 8);
 }
 
-function nextActivity(userId: number, skill: Skill): { title: string; link: string; level: string; reinforcement: boolean } | null {
-  const { level, reinforcement } = recommendedLevel(userId, skill);
-  const done = new Set((db.prepare("SELECT DISTINCT content_id FROM attempts WHERE user_id=? AND skill=?").all(userId, skill) as { content_id: string }[]).map((r) => r.content_id));
+async function nextActivity(userId: number, skill: Skill): Promise<{ title: string; link: string; level: string; reinforcement: boolean } | null> {
+  const { level, reinforcement } = await recommendedLevel(userId, skill);
+  const done = new Set((await db.all<{ content_id: string }>("SELECT DISTINCT content_id FROM attempts WHERE user_id=? AND skill=?", userId, skill)).map((r) => r.content_id));
   const pool: { id: string; title: string; level: string }[] =
     skill === "reading" ? READINGS : skill === "listening" ? LISTENINGS : skill === "writing" ? WRITING_PROMPTS : SPEAKING;
   const atLevel = pool.filter((a) => a.level === level);
@@ -107,10 +113,8 @@ function nextActivity(userId: number, skill: Skill): { title: string; link: stri
 }
 
 /** Notificaciones: actividades pendientes derivadas de las recomendaciones urgentes. */
-export function notifications(userId: number) {
-  return recommendations(userId)
+export async function notifications(userId: number) {
+  return (await recommendations(userId))
     .filter((r) => r.priority <= 3 || r.kind === "goal")
     .map((r) => ({ id: r.id, title: r.title, link: r.link, kind: r.kind }));
 }
-
-

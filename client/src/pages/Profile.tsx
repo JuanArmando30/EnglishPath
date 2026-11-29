@@ -4,6 +4,7 @@ import { useAuth, type Me } from "../lib/auth";
 import { ACCENT_NAMES, type Accent } from "../lib/speech";
 import { useTheme } from "../components/Layout";
 import { Button, Card, ErrorBox, LevelBadge, PageHeader, cx } from "../components/ui";
+import { JacrConnect } from "../components/JacrConnect";
 
 const GOALS = ["Trabajo / carrera profesional", "Viajes", "Estudios / universidad", "Examen oficial (IELTS, TOEFL, Cambridge)", "Entrevistas de trabajo", "Conversación diaria", "Entender series y películas", "Mudarme a otro país"];
 const INTERESTS = ["Tecnología", "Ciencia", "Deportes", "Cultura", "Negocios", "Salud", "Viajes", "Educación"];
@@ -81,6 +82,7 @@ export function ProfilePage() {
               </select>
             </div>
           </div>
+          <p className="text-xs text-muted">Zona horaria: <strong>{me!.profile.timezone}</strong> (se toma de tu navegador; se usa para tus rachas y tus minutos de cada día).</p>
           <ErrorBox error={err} />
           <div className="flex items-center gap-3"><Button onClick={save} loading={busy}>Guardar cambios</Button>{saved && <span className="text-sm text-good">✓ Guardado</span>}</div>
         </div>
@@ -88,6 +90,7 @@ export function ProfilePage() {
       <Card title="Apariencia">
         <Button variant="secondary" onClick={toggle}>{dark ? "Cambiar a modo claro" : "Cambiar a modo oscuro"}</Button>
       </Card>
+      <JacrConnect />
       <Card title="Seguridad">
         <form
           className="grid max-w-md gap-3"

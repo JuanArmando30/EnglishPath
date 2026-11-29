@@ -22,7 +22,7 @@ export const MASTERY_RULES = {
 export interface Evidence {
   score: number; // 0..100
   source: "practice" | "assessment";
-  created_at: string; // ISO / SQLite datetime
+  created_at: string; // ISO-8601
 }
 
 export function computeStatus(evidence: Evidence[], rules = MASTERY_RULES): { status: MasteryStatus; recentAvg: number; reasons: string[] } {
@@ -41,33 +41,30 @@ export function computeStatus(evidence: Evidence[], rules = MASTERY_RULES): { st
   return { status: reasons.length === 0 ? "mastered" : "developing", recentAvg, reasons };
 }
 
-export function addEvidence(userId: number, itemType: "grammar" | "competency", itemId: string, score: number, source: "practice" | "assessment", attemptId: number | null) {
-  db.prepare("INSERT INTO mastery_evidence (user_id, item_type, item_id, score, source, attempt_id) VALUES (?,?,?,?,?,?)").run(
-    userId, itemType, itemId, score, source, attemptId,
-  );
-  refreshMastery(userId, itemType, itemId);
+export async function addEvidence(userId: number, itemType: "grammar" | "competency", itemId: string, score: number, source: "practice" | "assessment", attemptId: number | null) {
+  await db.run("INSERT INTO mastery_evidence (user_id, item_type, item_id, score, source, attempt_id) VALUES (?,?,?,?,?,?)", userId, itemType, itemId, score, source, attemptId);
+  await refreshMastery(userId, itemType, itemId);
 }
 
-export function getEvidence(userId: number, itemType: string, itemId: string): Evidence[] {
-  return db
-    .prepare("SELECT score, source, created_at FROM mastery_evidence WHERE user_id=? AND item_type=? AND item_id=? ORDER BY created_at")
-    .all(userId, itemType, itemId) as unknown as Evidence[];
+export async function getEvidence(userId: number, itemType: string, itemId: string): Promise<Evidence[]> {
+  return db.all<Evidence>("SELECT score, source, created_at FROM mastery_evidence WHERE user_id=? AND item_type=? AND item_id=? ORDER BY created_at, id", userId, itemType, itemId);
 }
 
-export function refreshMastery(userId: number, itemType: string, itemId: string) {
-  const ev = getEvidence(userId, itemType, itemId);
+export async function refreshMastery(userId: number, itemType: string, itemId: string) {
+  const ev = await getEvidence(userId, itemType, itemId);
   const { status, recentAvg } = computeStatus(ev);
-  db.prepare(
+  await db.run(
     `INSERT INTO mastery (user_id, item_type, item_id, status, evidence_count, recent_avg, updated_at)
-     VALUES (?,?,?,?,?,?,datetime('now'))
-     ON CONFLICT(user_id, item_type, item_id) DO UPDATE SET status=excluded.status, evidence_count=excluded.evidence_count,
+     VALUES (?,?,?,?,?,?,now())
+     ON CONFLICT (user_id, item_type, item_id) DO UPDATE SET status=excluded.status, evidence_count=excluded.evidence_count,
        recent_avg=excluded.recent_avg, updated_at=excluded.updated_at`,
-  ).run(userId, itemType, itemId, status, ev.length, recentAvg);
+    userId, itemType, itemId, status, ev.length, recentAvg,
+  );
 }
 
-export function masteryMap(userId: number, itemType: string): Map<string, { status: MasteryStatus; evidence_count: number; recent_avg: number }> {
-  const rows = db.prepare("SELECT item_id, status, evidence_count, recent_avg FROM mastery WHERE user_id=? AND item_type=?").all(userId, itemType) as {
-    item_id: string; status: MasteryStatus; evidence_count: number; recent_avg: number;
-  }[];
+export async function masteryMap(userId: number, itemType: string): Promise<Map<string, { status: MasteryStatus; evidence_count: number; recent_avg: number }>> {
+  const rows = await db.all<{ item_id: string; status: MasteryStatus; evidence_count: number; recent_avg: number }>(
+    "SELECT item_id, status, evidence_count, recent_avg FROM mastery WHERE user_id=? AND item_type=?", userId, itemType,
+  );
   return new Map(rows.map((r) => [r.item_id, r]));
 }

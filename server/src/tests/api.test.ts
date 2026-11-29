@@ -5,13 +5,11 @@
  */
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import type { Server } from "node:http";
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "englishpath-"));
-process.env.DATABASE_PATH = path.join(tmp, "test.db");
+// Postgres embebido (PGlite) en memoria: cada ejecución empieza con una base vacía
+process.env.PGLITE_DIR = "memory://";
+process.env.DATABASE_URL = "";
 process.env.NODE_ENV = "test";
 process.env.GROQ_API_KEY = "";
 process.env.ENABLE_EXTERNAL_DICTIONARY = "false";
@@ -42,8 +40,10 @@ before(async () => {
   const addr = server.address() as { port: number };
   base = `http://127.0.0.1:${addr.port}/api`;
 });
-after(() => {
+after(async () => {
   server.close();
+  const { closeDb } = await import("../db/database.js");
+  await closeDb();
 });
 
 test("auth: validation, register, me, login", async () => {

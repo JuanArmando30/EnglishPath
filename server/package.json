@@ -5,12 +5,14 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
-    "seed": "tsx src/db/seed.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --test --import tsx src/tests/unit.test.ts src/tests/api.test.ts",
-    "backup": "tsx src/db/backup.ts"
+    "test": "node --test --import tsx src/tests/unit.test.ts src/tests/api.test.ts src/tests/integration.test.ts",
+    "backup": "tsx src/db/backup.ts",
+    "migrate:sqlite": "tsx src/db/migrate-from-sqlite.ts"
   },
   "dependencies": {
+    "@electric-sql/pglite": "^0.6.1",
+    "@vercel/functions": "^3.12.0",
     "bcryptjs": "^3.0.3",
     "cookie-parser": "^1.4.7",
     "dotenv": "^18.0.10",
@@ -19,6 +21,7 @@
     "groq-sdk": "^1.6.0",
     "helmet": "^8.3.0",
     "jsonwebtoken": "^9.0.3",
+    "pg": "^8.23.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -27,6 +30,7 @@
     "@types/express": "^5.0.6",
     "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^26.6.6",
+    "@types/pg": "^8.23.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   }

@@ -39,9 +39,17 @@ export const SKILL_LABEL: Record<string, string> = {
 
 export const STATUS_LABEL: Record<string, string> = { to_learn: "Por aprender", developing: "En desarrollo", mastered: "Dominado" };
 
+/** Convierte una fecha del servidor (ISO-8601, o el formato antiguo "YYYY-MM-DD HH:MM:SS" en UTC) a Date. */
+export function parseDate(s: string) {
+  return new Date(s.includes("T") ? s : s.replace(" ", "T") + "Z");
+}
+
 export function fmtDate(s: string) {
-  const d = new Date(s.includes("T") ? s : s.replace(" ", "T") + "Z");
-  return d.toLocaleDateString("es", { day: "numeric", month: "short", year: "numeric" });
+  return parseDate(s).toLocaleDateString("es", { day: "numeric", month: "short", year: "numeric" });
+}
+
+export function fmtDateTime(s: string) {
+  return parseDate(s).toLocaleString("es", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 }
 
 export function fmtMinutes(m: number) {

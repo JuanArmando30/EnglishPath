@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Brain, Layers, Search } from "lucide-react";
 import { api, ApiError } from "../lib/api";
-import { useApi, useTimer } from "../lib/hooks";
+import { parseDate, useApi, useTimer } from "../lib/hooks";
 import { useAuth } from "../lib/auth";
 import { SpeakButton } from "../components/Audio";
 import { QuestionList, ResultSummary } from "../components/Questions";
@@ -25,7 +25,7 @@ export function VocabularyPage() {
   );
   if (loading && !data) return <Spinner />;
   if (error) return <ErrorBox error={error} onRetry={reload} />;
-  const due = data.words.filter((w: any) => w.due && new Date(w.due.replace(" ", "T") + "Z") <= new Date()).length;
+  const due = data.words.filter((w: any) => w.due && parseDate(w.due) <= new Date()).length;
   const sel = "rounded-xl border border-line bg-surface px-3 py-2 text-sm text-ink";
 
   return (

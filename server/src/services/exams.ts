@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { db, json } from "../db/database.js";
+import { db, tx, json } from "../db/database.js";
 import { config } from "../config.js";
 import { GRAMMAR } from "../content/grammar.js";
 import { VOCABULARY } from "../content/vocabulary.js";
@@ -13,7 +13,7 @@ import { LEVELS, SKILLS, levelIndex, nextLevel, type Level, type Question } from
 import { mcq } from "../content/helpers.js";
 import { HttpError } from "../middleware/http.js";
 import { gradeQuestion, publicQuestion, wordAccuracy, type GradeResult } from "./scoring.js";
-import { recordActivity } from "./activity.js";
+import { recordActivity, logLevelChange, saveEvaluation } from "./activity.js";
 import { correctWriting } from "./ai.js";
 import { getProfile } from "./progress.js";
 import { levelReadiness } from "./path.js";
@@ -54,13 +54,13 @@ function vocabQuestions(level: Level, n: number): Question[] {
   });
 }
 
-function leastPracticed<T extends { id: string; level: Level }>(userId: number, pool: T[], level: Level): T {
+async function leastPracticed<T extends { id: string; level: Level }>(userId: number, pool: T[], level: Level): Promise<T> {
   const atLevel = pool.filter((p) => p.level === level);
-  const counts = new Map((db.prepare("SELECT content_id, COUNT(*) AS n FROM attempts WHERE user_id=? GROUP BY content_id").all(userId) as { content_id: string; n: number }[]).map((r) => [r.content_id, r.n]));
+  const counts = new Map((await db.all<{ content_id: string; n: number }>("SELECT content_id, COUNT(*) AS n FROM attempts WHERE user_id=? GROUP BY content_id", userId)).map((r) => [r.content_id, r.n]));
   return rnd(atLevel).sort((a, b) => (counts.get(a.id) ?? 0) - (counts.get(b.id) ?? 0))[0];
 }
 
-function buildSpec(userId: number, type: ExamType, level: Level | null): ExamSpec {
+async function buildSpec(userId: number, type: ExamType, level: Level | null): Promise<ExamSpec> {
   if (type === "placement" || type === "diagnostic") {
     const itemLevels: Record<string, Level> = {};
     const grammar: Question[] = [], vocabulary: Question[] = [];
@@ -84,8 +84,8 @@ function buildSpec(userId: number, type: ExamType, level: Level | null): ExamSpe
     };
   }
   if (!level) throw new HttpError(400, "Nivel requerido");
-  const reading = leastPracticed(userId, READINGS, level);
-  const listening = leastPracticed(userId, LISTENINGS, level);
+  const reading = await leastPracticed(userId, READINGS, level);
+  const listening = await leastPracticed(userId, LISTENINGS, level);
   const spec: ExamSpec = {
     type, level,
     grammar: grammarQuestions(level, type === "level" ? 10 : 6),
@@ -102,19 +102,19 @@ function buildSpec(userId: number, type: ExamType, level: Level | null): ExamSpe
   return spec;
 }
 
-export function startExam(userId: number, type: ExamType, requestedLevel?: Level) {
-  const p = getProfile(userId);
+export async function startExam(userId: number, type: ExamType, requestedLevel?: Level) {
+  const p = await getProfile(userId);
   let level: Level | null = null;
   if (type === "level") {
     level = p.overall_level;
-    const readiness = levelReadiness(userId, level);
+    const readiness = await levelReadiness(userId, level);
     if (!readiness.ready) throw new HttpError(403, "Aún no cumples los criterios para el examen de nivel.", { criteria: readiness.criteria });
   } else if (type === "progress") level = requestedLevel ?? p.overall_level;
   if (type === "placement" && p.placement_done) type = "diagnostic";
 
-  const spec = buildSpec(userId, type, level);
-  const info = db.prepare("INSERT INTO exam_sessions (user_id, type, level, spec) VALUES (?,?,?,?)").run(userId, type, level, JSON.stringify(spec));
-  return publicExam(Number(info.lastInsertRowid), spec);
+  const spec = await buildSpec(userId, type, level);
+  const sessionId = await db.insert("INSERT INTO exam_sessions (user_id, type, level, spec) VALUES (?,?,?,?)", userId, type, level, JSON.stringify(spec));
+  return publicExam(sessionId, spec);
 }
 
 function publicExam(sessionId: number, spec: ExamSpec) {
@@ -144,7 +144,7 @@ export interface ExamSubmission {
 type SectionKey = "grammar" | "vocabulary" | "reading" | "listening" | "writing" | "speaking";
 
 export async function submitExam(userId: number, sessionId: number, sub: ExamSubmission) {
-  const row = db.prepare("SELECT * FROM exam_sessions WHERE id=? AND user_id=?").get(sessionId, userId) as { spec: string; completed_at: string | null; type: ExamType; level: Level | null } | undefined;
+  const row = await db.get<{ spec: string; completed_at: string | null; type: ExamType; level: Level | null }>("SELECT * FROM exam_sessions WHERE id=? AND user_id=?", sessionId, userId);
   if (!row) throw new HttpError(404, "Evaluación no encontrada");
   if (row.completed_at) throw new HttpError(409, "Esta evaluación ya fue enviada");
   const spec = json<ExamSpec>(row.spec, { type: row.type, level: row.level });
@@ -157,7 +157,7 @@ export async function submitExam(userId: number, sessionId: number, sub: ExamSub
     return g.length ? Math.round((g.reduce((s, r) => s + (r.score ?? 0), 0) / g.length) * 100) : null;
   };
   const isPlacement = spec.type === "placement" || spec.type === "diagnostic";
-  const evalLevel: Level = spec.level ?? getProfile(userId).overall_level;
+  const evalLevel: Level = spec.level ?? (await getProfile(userId)).overall_level;
   const perSkill = Math.max(1, Math.round(sub.durationSec / 6));
 
   for (const key of ["grammar", "vocabulary"] as const) {
@@ -166,7 +166,7 @@ export async function submitExam(userId: number, sessionId: number, sub: ExamSub
     sectionResults[key] = rs;
     sectionScores[key] = pct(rs);
     if (!isPlacement)
-      recordActivity({ userId, module: "evaluation", skill: key, contentId: `exam-${sessionId}-${key}`, level: evalLevel, questions: spec[key], results: rs, durationSec: perSkill, isAssessment: true, details: { sessionId, examType: spec.type } });
+      await recordActivity({ userId, module: "evaluation", skill: key, contentId: `exam-${sessionId}-${key}`, level: evalLevel, questions: spec[key], results: rs, durationSec: perSkill, isAssessment: true, details: { sessionId, examType: spec.type } });
   }
   for (const key of ["reading", "listening"] as const) {
     if (!spec[key]) continue;
@@ -175,7 +175,7 @@ export async function submitExam(userId: number, sessionId: number, sub: ExamSub
       const rs = grade(block.questions);
       all.push(...rs);
       if (!isPlacement)
-        recordActivity({ userId, module: "evaluation", skill: key, contentId: block.contentId, level: block.level, questions: block.questions, results: rs, durationSec: perSkill, isAssessment: true, details: { sessionId, examType: spec.type } });
+        await recordActivity({ userId, module: "evaluation", skill: key, contentId: block.contentId, level: block.level, questions: block.questions, results: rs, durationSec: perSkill, isAssessment: true, details: { sessionId, examType: spec.type } });
     }
     sectionResults[key] = all;
     sectionScores[key] = pct(all);
@@ -201,7 +201,7 @@ export async function submitExam(userId: number, sessionId: number, sub: ExamSub
       estimatedWritingLevel = fb.estimated_cefr;
       sectionScores.writing = Math.round(Math.max(0, Math.min(100, fb.overall_score)));
       if (!isPlacement)
-        recordActivity({
+        await recordActivity({
           userId, module: "evaluation", skill: "writing", contentId: spec.writing.promptId, level: evalLevel, score: sectionScores.writing, durationSec: perSkill, isAssessment: true,
           details: { sessionId }, errors: fb.errors.map((e) => ({ category: e.grammar_topic ? GRAMMAR.find((g) => g.id === e.grammar_topic)?.title ?? e.category : `Writing: ${e.category}`, grammarTopic: e.grammar_topic || null, original: e.original, correction: e.correction, explanation: e.explanation })),
         });
@@ -220,7 +220,7 @@ export async function submitExam(userId: number, sessionId: number, sub: ExamSub
       speakingDetail = { transcript: t, accuracy: acc.accuracy, missing: acc.missing, note: "Se mide la inteligibilidad según el reconocimiento de voz del navegador; no es una evaluación fonética completa." };
       sectionScores.speaking = Math.round(acc.accuracy * 100);
       if (!isPlacement)
-        recordActivity({ userId, module: "evaluation", skill: "speaking", contentId: spec.speaking.exerciseId, level: evalLevel, score: sectionScores.speaking, durationSec: perSkill, isAssessment: true, details: { sessionId, transcript: t } });
+        await recordActivity({ userId, module: "evaluation", skill: "speaking", contentId: spec.speaking.exerciseId, level: evalLevel, score: sectionScores.speaking, durationSec: perSkill, isAssessment: true, details: { sessionId, transcript: t } });
     }
   }
 
@@ -235,7 +235,9 @@ export async function submitExam(userId: number, sessionId: number, sub: ExamSub
     placementLevels = placementResult(spec, sub.answers, sectionScores, estimatedWritingLevel);
     report = { ...report, placementLevels };
     if (spec.type === "diagnostic") {
-      const prev = db.prepare("SELECT score, section_scores, created_at, report FROM evaluations WHERE user_id=? AND type IN ('placement','diagnostic') ORDER BY created_at DESC LIMIT 1").get(userId) as { score: number; section_scores: string; created_at: string; report: string } | undefined;
+      const prev = await db.get<{ score: number; section_scores: string; created_at: string; report: string }>(
+        "SELECT score, section_scores, created_at, report FROM evaluations WHERE user_id=? AND type IN ('placement','diagnostic') ORDER BY created_at DESC, id DESC LIMIT 1", userId,
+      );
       if (prev) report.comparison = { previousScore: prev.score, previousSections: json(prev.section_scores, {}), previousDate: prev.created_at, previousLevels: json<Record<string, unknown>>(prev.report, {}).placementLevels ?? null };
     }
   }
@@ -245,22 +247,22 @@ export async function submitExam(userId: number, sessionId: number, sub: ExamSub
     const requiredOk = required.every((k) => typeof sectionScores[k] === "number");
     const minOk = evaluated.every((v) => v >= ADVANCEMENT.examMinSection);
     passed = requiredOk && minOk && (total ?? 0) >= ADVANCEMENT.examPassScore;
-    report = { ...report, ...levelReport(userId, spec.level, sectionScores, notEvaluated, passed) };
+    report = { ...report, ...(await levelReport(userId, spec.level, sectionScores, notEvaluated, passed)) };
   }
-  if (spec.type === "progress") report = { ...report, comparison: previousOfType(userId, "progress", spec.level) };
+  if (spec.type === "progress") report = { ...report, comparison: await previousOfType(userId, "progress", spec.level) };
 
-  const evalId = Number(
-    db.prepare("INSERT INTO evaluations (user_id, session_id, type, level, score, section_scores, passed, report) VALUES (?,?,?,?,?,?,?,?)").run(
-      userId, sessionId, spec.type, spec.level, total, JSON.stringify(sectionScores), passed === null ? null : passed ? 1 : 0, JSON.stringify(report),
-    ).lastInsertRowid,
-  );
-  db.prepare("UPDATE exam_sessions SET completed_at=datetime('now') WHERE id=?").run(sessionId);
+  return tx(async () => {
+    // Cierre atómico: si otra petición ya envió este examen, no se registra dos veces
+    const closed = await db.run("UPDATE exam_sessions SET completed_at=now() WHERE id=? AND completed_at IS NULL", sessionId);
+    if (!closed) throw new HttpError(409, "Esta evaluación ya fue enviada");
+    const evalId = await saveEvaluation({ userId, sessionId, type: spec.type, level: spec.level, score: total, sectionScores, passed, report });
 
-  let certificate: { code: string; level: Level } | null = null;
-  if (spec.type === "placement" && placementLevels) applyPlacement(userId, placementLevels);
-  if (passed && spec.level) certificate = promote(userId, spec.level, evalId);
+    let certificate: { code: string; level: Level } | null = null;
+    if (spec.type === "placement" && placementLevels) await applyPlacement(userId, placementLevels);
+    if (passed && spec.level) certificate = await promote(userId, spec.level, evalId);
 
-  return { evaluationId: evalId, type: spec.type, level: spec.level, score: total, sectionScores, passed, report, certificate };
+    return { evaluationId: evalId, type: spec.type, level: spec.level, score: total, sectionScores, passed, report, certificate };
+  });
 }
 
 /** Nivel por bloques: el nivel de trabajo es el primero en el que la precisión baja de 60%. */
@@ -295,22 +297,25 @@ function placementResult(spec: ExamSpec, answers: Record<string, unknown>, secti
   return { overall, reading: skillLevel(skillMiss.reading), listening: skillLevel(skillMiss.listening), writing, speaking };
 }
 
-function applyPlacement(userId: number, lv: Record<string, Level>) {
-  db.prepare(
-    "UPDATE profiles SET placement_done=1, overall_level=?, reading_level=?, listening_level=?, writing_level=?, speaking_level=?, updated_at=datetime('now') WHERE user_id=?",
-  ).run(lv.overall, lv.reading, lv.listening, lv.writing, lv.speaking, userId);
-  const ins = db.prepare("INSERT INTO level_history (user_id, skill, level, reason) VALUES (?,?,?,?)");
-  for (const [skill, level] of Object.entries(lv)) ins.run(userId, skill, level, "Prueba de colocación inicial");
+async function applyPlacement(userId: number, lv: Record<string, Level>) {
+  await db.run(
+    "UPDATE profiles SET placement_done=1, overall_level=?, reading_level=?, listening_level=?, writing_level=?, speaking_level=?, updated_at=now() WHERE user_id=?",
+    lv.overall, lv.reading, lv.listening, lv.writing, lv.speaking, userId,
+  );
+  for (const [skill, level] of Object.entries(lv)) await logLevelChange(userId, skill, level, "Prueba de colocación inicial");
 }
 
-function previousOfType(userId: number, type: string, level: Level | null) {
-  const prev = db.prepare("SELECT score, section_scores, created_at FROM evaluations WHERE user_id=? AND type=? AND level IS ? ORDER BY created_at DESC LIMIT 1").get(userId, type, level) as { score: number; section_scores: string; created_at: string } | undefined;
+async function previousOfType(userId: number, type: string, level: Level | null) {
+  const prev = await db.get<{ score: number; section_scores: string; created_at: string }>(
+    "SELECT score, section_scores, created_at FROM evaluations WHERE user_id=? AND type=? AND level IS NOT DISTINCT FROM ? ORDER BY created_at DESC, id DESC LIMIT 1",
+    userId, type, level,
+  );
   return prev ? { previousScore: prev.score, previousSections: json(prev.section_scores, {}), previousDate: prev.created_at } : null;
 }
 
-function levelReport(userId: number, level: Level, sections: Partial<Record<SectionKey, number | null>>, notEvaluated: { section: SectionKey; reason: string }[], passed: boolean) {
+async function levelReport(userId: number, level: Level, sections: Partial<Record<SectionKey, number | null>>, notEvaluated: { section: SectionKey; reason: string }[], passed: boolean) {
   const plan = LEVEL_PLANS.find((p) => p.level === level)!;
-  const m = masteryMap(userId, "grammar");
+  const m = await masteryMap(userId, "grammar");
   const topics = GRAMMAR.filter((g) => g.level === level);
   const acquired: string[] = [], pending: string[] = [];
   for (const s of SKILLS) {
@@ -332,17 +337,18 @@ function levelReport(userId: number, level: Level, sections: Partial<Record<Sect
 
 const cap = (s: string) => s[0].toUpperCase() + s.slice(1);
 
-function promote(userId: number, level: Level, evaluationId: number) {
+async function promote(userId: number, level: Level, evaluationId: number) {
   const code = `EP-${level}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
-  db.prepare("INSERT INTO certificates (user_id, level, evaluation_id, code) VALUES (?,?,?,?)").run(userId, level, evaluationId, code);
+  await db.run("INSERT INTO certificates (user_id, level, evaluation_id, code) VALUES (?,?,?,?)", userId, level, evaluationId, code);
   const nl = nextLevel(level);
   if (nl) {
-    const p = getProfile(userId);
+    const p = await getProfile(userId);
     const raise = (cur: Level) => (levelIndex(cur) < levelIndex(nl) ? nl : cur);
-    db.prepare("UPDATE profiles SET overall_level=?, reading_level=?, listening_level=?, writing_level=?, speaking_level=?, updated_at=datetime('now') WHERE user_id=?").run(
+    await db.run(
+      "UPDATE profiles SET overall_level=?, reading_level=?, listening_level=?, writing_level=?, speaking_level=?, updated_at=now() WHERE user_id=?",
       nl, raise(p.reading_level), raise(p.listening_level), raise(p.writing_level), raise(p.speaking_level), userId,
     );
-    db.prepare("INSERT INTO level_history (user_id, skill, level, reason) VALUES (?,?,?,?)").run(userId, "overall", nl, `Examen de nivel ${level} aprobado`);
+    await logLevelChange(userId, "overall", nl, `Examen de nivel ${level} aprobado`);
   }
   return { code, level };
 }
