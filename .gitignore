@@ -1,0 +1,39 @@
+# ── Dependencias y compilados (se regeneran con npm install / npm run build)
+node_modules/
+client/dist/
+dist/
+coverage/
+*.tsbuildinfo
+
+# ── Secretos: NUNCA al repositorio (solo se sube .env.example)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ── Datos personales: base de datos, secreto JWT, copias de seguridad, audios
+server/data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+backups/
+exports/
+
+# ── Registros
+*.log
+npm-debug.log*
+
+# ── Archivos de Windows y OneDrive
+desktop.ini
+Thumbs.db
+*.tmp
+~$*
+
+# ── Editor (se comparte solo la lista de extensiones recomendadas)
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store

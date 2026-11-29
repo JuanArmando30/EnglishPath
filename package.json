@@ -1,0 +1,21 @@
+{
+  "name": "englishpath",
+  "private": true,
+  "version": "1.0.0",
+  "description": "EnglishPath - plataforma adaptativa para aprender inglés (MCER A1-C2)",
+  "workspaces": [
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "dev": "concurrently -n api,web -c blue,green \"npm run dev -w server\" \"npm run dev -w client\"",
+    "build": "npm run build -w client && npm run typecheck -w server",
+    "start": "npm run start -w server",
+    "seed": "npm run seed -w server",
+    "test": "npm run test -w server"
+  },
+  "devDependencies": {
+    "concurrently": "^10.0.7",
+    "playwright-core": "^1.65.0"
+  }
+}

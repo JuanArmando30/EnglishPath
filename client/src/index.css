@@ -1,0 +1,91 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Tokens de diseño: claros por defecto, oscuros bajo .dark */
+:root {
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-2: #f1f3f6;
+  --border: #e3e6eb;
+  --text: #14171c;
+  --text-2: #4a5160;
+  --muted: #747b88;
+  --primary: #2a78d6;
+  --primary-ink: #ffffff;
+  --primary-soft: #e8f1fc;
+  --good: #1a7f4b;
+  --good-soft: #e5f5ec;
+  --warn: #9a6400;
+  --warn-soft: #fdf3dc;
+  --bad: #c0352f;
+  --bad-soft: #fdeceb;
+  /* Series categóricas (paleta validada, slots 1-4) */
+  --series-1: #2a78d6;
+  --series-2: #eb6834;
+  --series-3: #1baf7a;
+  --series-4: #eda100;
+  --grid: #e8eaee;
+}
+.dark {
+  --bg: #0f1114;
+  --surface: #181b20;
+  --surface-2: #20242b;
+  --border: #2c313a;
+  --text: #eef0f3;
+  --text-2: #c0c5ce;
+  --muted: #8d94a1;
+  --primary: #4a90e8;
+  --primary-ink: #0b0d10;
+  --primary-soft: #1a2a40;
+  --good: #4cc488;
+  --good-soft: #13291e;
+  --warn: #e6b04a;
+  --warn-soft: #2e2512;
+  --bad: #f07a74;
+  --bad-soft: #351816;
+  --series-1: #3987e5;
+  --series-2: #d95926;
+  --series-3: #199e70;
+  --series-4: #c98500;
+  --grid: #262a31;
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-line: var(--border);
+  --color-ink: var(--text);
+  --color-ink-2: var(--text-2);
+  --color-muted: var(--muted);
+  --color-primary: var(--primary);
+  --color-primary-ink: var(--primary-ink);
+  --color-primary-soft: var(--primary-soft);
+  --color-good: var(--good);
+  --color-good-soft: var(--good-soft);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-bad: var(--bad);
+  --color-bad-soft: var(--bad-soft);
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+html { color-scheme: light; }
+html.dark { color-scheme: dark; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; border-radius: 6px; }
+
+.reading-text p { margin-bottom: 0.9rem; line-height: 1.75; }
+.word { cursor: pointer; border-radius: 4px; }
+.word:hover { background: var(--primary-soft); }
+.word-selected { background: var(--primary-soft); outline: 1px solid var(--primary); }
+
+@media (prefers-reduced-motion: reduce) {
+  * { animation: none !important; transition: none !important; }
+}
