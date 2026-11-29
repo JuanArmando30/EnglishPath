@@ -3,6 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "description": "EnglishPath - plataforma adaptativa para aprender inglés (MCER A1-C2)",
+  "license": "MIT",
   "workspaces": [
     "server",
     "client"

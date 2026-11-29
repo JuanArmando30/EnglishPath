@@ -96,3 +96,7 @@ Para añadir un elemento basta con agregarlo al arreglo correspondiente. `npm te
 Consulta [docs/DEPLOY.md](docs/DEPLOY.md). Explica tres opciones (tu PC con Cloudflare Tunnel, un VPS o Docker con volumen), los requisitos de HTTPS y disco persistente, y cómo hacer copias de seguridad (`npm run backup -w server`).
 
 Más detalles técnicos en [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Licencia
+
+[MIT](LICENSE) © 2026 JuanArmando30
