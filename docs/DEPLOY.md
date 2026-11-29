@@ -1,94 +1,109 @@
-# Poner EnglishPath en línea
+# Poner EnglishPath en línea (gratis): Vercel + Neon
 
-Hay dos requisitos que conviene tener presentes desde el principio:
+| Pieza | Servicio | Plan gratuito (verificado en noviembre de 2026) |
+|---|---|---|
+| Sitio y API | **Vercel Hobby** | Uso personal y no comercial. Funciones de hasta 300 s (aquí se usan 60 s), peticiones de hasta 4,5 MB, HTTPS y un cron diario |
+| Base de datos | **Neon Free** | Postgres de 1 GB por proyecto y 100 horas de cómputo al mes. Se suspende tras 5 min sin uso y despierta en menos de un segundo |
+| Respaldos | **GitHub Actions** | `pg_dump` diario cifrado (workflow `backup.yml`) |
 
-1. **El progreso vive en un archivo SQLite** (`DATABASE_PATH`). El servidor debe guardarlo en un **disco persistente**. Si la plataforma borra el disco en cada reinicio (como los planes gratuitos de Render o Koyeb), se pierden todos los datos.
-2. **Hace falta HTTPS.** El navegador solo permite usar el micrófono (Speaking) en sitios seguros, y la cookie de sesión se marca como `Secure` en producción.
+> Los límites de los planes gratuitos cambian: revísalos en <https://vercel.com/docs/plans/hobby> y <https://neon.com/docs/introduction/plans> antes de desplegar.
 
-## Variables de producción
+## 1. Neon: crear la base de datos
 
-```env
-NODE_ENV=production
-PORT=4000
-JWT_SECRET=<cadena aleatoria larga, por ejemplo: openssl rand -hex 48>
-DATABASE_PATH=/ruta/persistente/englishpath.db
-GROQ_API_KEY=<tu clave gratuita de https://console.groq.com/keys>
-TRUST_PROXY=1          # si hay un proxy delante (Caddy, Cloudflare, Railway...)
+1. Entra a <https://console.neon.tech> con tu cuenta de GitHub.
+2. Crea un proyecto llamado `englishpath`, con **Postgres 17** y la región **AWS US East (N. Virginia)**, la misma región donde se ejecutan por defecto las funciones de Vercel.
+3. En **Connect**, copia dos cadenas de conexión:
+   - **Pooled** (el host contiene `-pooler`) → para Vercel (`DATABASE_URL`).
+   - **Direct** (sin `-pooler`) → para los respaldos y la migración inicial.
+
+## 2. Generar los secretos
+
+En PowerShell, dentro de la carpeta del proyecto:
+
+```powershell
+node -e "console.log('JWT_SECRET=' + require('crypto').randomBytes(48).toString('hex'))"
+node -e "console.log('CRON_SECRET=' + require('crypto').randomBytes(32).toString('hex'))"
 ```
 
-> Fija `JWT_SECRET` explícitamente. Si cambia, todas las sesiones se cierran, aunque los datos no se pierden.
+Guárdalos en tu gestor de contraseñas. **No los pegues en ningún archivo del repositorio.**
 
-## Opción A — Tu propia computadora + Cloudflare Tunnel (gratis)
+## 3. Copiar tus datos actuales (versión SQLite) a Neon
 
-Es la forma más rápida: tus datos quedan en tu equipo y obtienes una URL con HTTPS. La desventaja es que **la computadora debe estar encendida** para que la app esté disponible.
+Solo una vez y **antes** de registrarte en la versión en línea:
+
+```powershell
+$env:DATABASE_URL = "postgresql://…(cadena DIRECTA de Neon)…"
+npm run migrate:sqlite
+Remove-Item Env:DATABASE_URL
+```
+
+El script lee `server/data/englishpath.db` en modo de solo lectura, conserva los ids, convierte las fechas a UTC y se niega a ejecutarse si el destino ya tiene usuarios. Tus sesiones actuales se cerrarán porque el `JWT_SECRET` de producción es otro: vuelve a iniciar sesión con tu correo y contraseña de siempre.
+
+## 4. Vercel: crear el proyecto
+
+1. Entra a <https://vercel.com/new> con tu cuenta de GitHub e importa el repositorio **EnglishPath**.
+2. En *Framework Preset* elige **Other**. Build, salida, rutas y cron se leen de `vercel.json`.
+3. En **Environment Variables**, con el alcance **Production**, define:
+
+   | Variable | Valor |
+   |---|---|
+   | `DATABASE_URL` | cadena **pooled** de Neon |
+   | `JWT_SECRET` | el que generaste |
+   | `CRON_SECRET` | el que generaste |
+   | `DEFAULT_TIMEZONE` | `America/Mexico_City` (o la tuya) |
+   | `GROQ_API_KEY` | opcional: tu clave de <https://console.groq.com/keys> |
+   | `AI_MODEL` | `openai/gpt-oss-120b` |
+
+4. Pulsa **Deploy**.
+5. Comprueba que todo funciona en `https://<tu-proyecto>.vercel.app/api/health`. La respuesta debe ser `{"ok":true,"db":true,…}`.
+
+### Ramas y previsualizaciones
+
+Vercel publica `main` en producción y cada rama o *pull request* como previsualización. Como las variables tienen alcance **Production**, las previsualizaciones no tocan tu base real. Si quieres que funcionen, crea en Neon una **rama** de la base de datos (gratis) y asígnala a `DATABASE_URL` con alcance **Preview**.
+
+### Tarea diaria
+
+`vercel.json` programa `GET /api/cron/daily` a las 09:00 UTC. Vercel envía `Authorization: Bearer <CRON_SECRET>` y la tarea hace tres cosas:
+- genera el resumen diario de los usuarios conectados con JACR;
+- reintenta los envíos pendientes;
+- limpia los datos caducados (límites de peticiones, quizzes abandonados y caché del diccionario).
+
+## 5. Respaldos diarios (GitHub Actions)
+
+En GitHub, entra a *Settings → Secrets and variables → Actions → New repository secret* y crea:
+
+- `NEON_DATABASE_URL`: la cadena **directa** de Neon.
+- `BACKUP_PASSPHRASE`: una frase de paso larga. Guárdala también en tu gestor de contraseñas, porque sin ella el respaldo no se puede abrir.
+
+Después, en *Actions → Respaldo diario → Run workflow*, ejecútalo una vez a mano. Cada respaldo queda como artefacto cifrado durante 14 días. El cifrado es obligatorio: en un repositorio público, cualquier usuario de GitHub puede descargar los artefactos.
+
+Para restaurar:
 
 ```bash
-npm install
-npm run build
-# Windows (PowerShell):  $env:NODE_ENV="production"; npm start
-NODE_ENV=production npm start          # http://localhost:4000
+gpg --decrypt englishpath.dump.gpg > englishpath.dump
+pg_restore --no-owner -d "postgresql://…" englishpath.dump
 ```
 
-Instala `cloudflared` (en Windows: `winget install Cloudflare.cloudflared`) y ejecuta:
+Además, `npm run backup` exporta toda la base a JSON (en local, la de PGlite; con `DATABASE_URL`, la de Neon).
 
-```bash
-cloudflared tunnel --url http://localhost:4000
-```
+## Qué cambia al estar en serverless
 
-El comando muestra una URL `https://algo.trycloudflare.com` que puedes abrir desde el celular o cualquier otro lugar.
-- Esa URL cambia cada vez que reinicias el túnel.
-- Para tener una URL fija necesitas un dominio propio añadido a Cloudflare (gratis si ya tienes el dominio) y un *named tunnel* (`cloudflared tunnel create englishpath`).
+- **Sin estado en memoria:** quizzes, caché del diccionario y límites de peticiones viven en Postgres.
+- **Audios de Speaking:** se guardan en la base de datos. Se conservan los 5 más recientes por ejercicio y cada grabación admite hasta unos 3 minutos (límite de 4,5 MB por petición de Vercel).
+- **Primer acceso del día:** puede tardar un poco más, mientras Neon "despierta" y se crea la función.
+- **Migraciones:** se aplican solas en el primer acceso tras cada despliegue.
 
-## Opción B — VPS (tu propio servidor en la nube, 24/7)
+## Alternativas
 
-Sirve cualquier VPS Linux:
-- **Oracle Cloud Always Free:** gratis, pero en 2026 redujo su capa gratuita y suele no tener capacidad disponible.
-- **Proveedores de pago:** alrededor de US$4–6 al mes (Hetzner, DigitalOcean, Vultr, etc.).
+- **Docker:** el `Dockerfile` sirve API y cliente en un proceso. Con `DATABASE_URL` usa Postgres; sin ella usa PGlite en el volumen `/data`.
+- **Tu PC:** `npm run build && npm start` usa PGlite en `%LOCALAPPDATA%\EnglishPath`. Para acceder desde fuera necesitas un túnel con HTTPS (por ejemplo, `cloudflared tunnel --url http://localhost:4000`), y la app solo estará disponible mientras el PC esté encendido.
 
-```bash
-# En el servidor (Ubuntu)
-curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash - && sudo apt install -y nodejs git
-git clone <tu-repo> englishpath && cd englishpath
-npm ci && npm run build
-cp .env.example server/.env   # y completa las variables de producción
-sudo npm i -g pm2
-NODE_ENV=production pm2 start "npx tsx src/index.ts" --name englishpath --cwd server
-pm2 save && pm2 startup
-```
+## Solución de problemas
 
-Para HTTPS, instala **Caddy**, que obtiene el certificado automáticamente:
-- Puedes usar un subdominio gratuito de <https://www.duckdns.org> que apunte a la IP del servidor.
-- Archivo `/etc/caddy/Caddyfile`:
-
-```
-tu-subdominio.duckdns.org {
-    reverse_proxy localhost:4000
-}
-```
-
-## Opción C — Plataforma con Docker y volumen (de pago, la más simple)
-
-El repositorio incluye un `Dockerfile`. Sirve en plataformas que permiten **volúmenes persistentes**, por ejemplo:
-- Railway (plan Hobby, alrededor de US$5 al mes);
-- Fly.io;
-- Render con un plan de pago y un disco.
-
-1. Sube el proyecto a GitHub y crea el servicio desde el repositorio.
-2. Monta un volumen en `/data`. La imagen ya define `DATABASE_PATH=/data/englishpath.db`.
-3. Define `JWT_SECRET` y `GROQ_API_KEY` en las variables de entorno.
-4. La plataforma te da una URL con HTTPS.
-
-## Copias de seguridad
-
-```bash
-npm run backup -w server                       # guarda en server/data/backups (conserva las 14 más recientes)
-npm run backup -w server -- /otra/carpeta      # o en otra ruta
-```
-
-En un VPS puedes automatizarlas con cron:
-
-```
-0 3 * * * cd /home/ubuntu/englishpath && npm run backup -w server
-```
-
-Copia también esas copias fuera del servidor, por ejemplo a tu computadora o a Google Drive.
+| Síntoma | Causa probable |
+|---|---|
+| `/api/health` responde `503` | `DATABASE_URL` incorrecta, o el proyecto de Neon está suspendido por cuota |
+| Error "JWT_SECRET es obligatorio" | Falta la variable en Vercel (alcance Production) |
+| Las funciones de IA muestran un aviso | Falta `GROQ_API_KEY`, o `AI_MODEL` no es un modelo de Groq |
+| JACR deja de recibir eventos tras cambiar `JWT_SECRET` | El secreto de la integración se cifra con esa clave: vuelve a conectar JACR desde el Perfil |
+| "La grabación es demasiado larga" | La grabación supera unos 3 minutos |

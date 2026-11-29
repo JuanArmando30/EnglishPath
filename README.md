@@ -6,7 +6,7 @@ Plataforma web para aprender inglés de A1 a C2 (MCER). Funciona como un tutor p
 
 ## Requisitos
 
-- **Node.js 22.5 o superior**. Se usa el módulo nativo `node:sqlite`; se probó con Node 26.
+- **Node.js 22.12 o superior** (probado con Node 24 y 26). **No hace falta instalar ninguna base de datos**: en desarrollo se usa PGlite (Postgres embebido) y en producción, Postgres (Neon).
 - Para Speaking: **Chrome o Edge**, que incluyen reconocimiento de voz. En otros navegadores se puede grabar y escuchar, pero no hay evaluación automática.
 - Opcional: una clave **gratuita** de **Groq** para activar las funciones de IA.
 
@@ -18,14 +18,22 @@ cp .env.example server/.env # y edita los valores (ver abajo)
 npm run dev                 # API en :4000 + cliente en http://localhost:5173
 ```
 
-Producción (un solo proceso, que sirve la API y el cliente compilado):
+La base de datos de desarrollo se guarda **fuera del proyecto**: en Windows, en `%LOCALAPPDATA%\EnglishPath\pgdata`. Así no la sincronizan OneDrive ni Dropbox, y no acaba en git.
+
+Si vienes de la versión con SQLite, copia tus datos una vez:
+
+```bash
+npm run migrate:sqlite      # lee server/data/englishpath.db (solo lectura) y lo copia a Postgres
+```
+
+Producción local (un solo proceso, que sirve la API y el cliente compilado):
 
 ```bash
 npm run build
 NODE_ENV=production npm start   # http://localhost:4000
 ```
 
-Pruebas (unitarias y de integración del flujo completo de la API):
+Pruebas (unitarias, flujo completo de la API e integración con un JACR simulado, sobre Postgres en memoria):
 
 ```bash
 npm test
@@ -35,13 +43,15 @@ npm test
 
 | Variable | Para qué sirve | Por defecto |
 |---|---|---|
-| `PORT` | Puerto de la API | `4000` |
-| `JWT_SECRET` | Firma las sesiones (cookie httpOnly). Si no se define, se genera uno y se guarda en `server/data/.jwt-secret` | auto |
-| `DATABASE_PATH` | Archivo SQLite | `./data/englishpath.db` |
+| `DATABASE_URL` | Postgres (Neon en producción). Vacía = PGlite local | vacío |
+| `JWT_SECRET` | Firma las sesiones (cookie httpOnly). **Obligatorio en producción.** En desarrollo se genera uno fuera del proyecto | auto (solo en desarrollo) |
 | `GROQ_API_KEY` | Activa las funciones de IA (ver abajo) | vacío |
 | `AI_MODEL` | Modelo en Groq (debe admitir *structured outputs* estrictos) | `openai/gpt-oss-120b` |
-| `TRUST_PROXY` | Ponlo en `1` si hay un proxy inverso delante (ver despliegue) | vacío |
+| `CRON_SECRET` | Protege la tarea diaria `/api/cron/daily` | vacío |
+| `DEFAULT_TIMEZONE` | Zona horaria hasta que el navegador envía la del usuario | `America/Mexico_City` |
+| `TRUST_PROXY` | Ponlo en `1` si hay un proxy inverso delante (en Vercel se activa solo) | vacío |
 | `ENABLE_EXTERNAL_DICTIONARY` | Consulta dictionaryapi.dev para palabras que no están en el diccionario local | `true` |
+| `PORT` | Puerto local de la API | `4000` |
 
 ### Servicios externos
 
@@ -91,9 +101,16 @@ Todo el contenido educativo está en `server/src/content/` como datos tipados:
 
 Para añadir un elemento basta con agregarlo al arreglo correspondiente. `npm test` valida la integridad del contenido: ids únicos, respuestas dentro de rango y temas existentes.
 
-## Poner la app en línea
+## Poner la app en línea (gratis)
 
-Consulta [docs/DEPLOY.md](docs/DEPLOY.md). Explica tres opciones (tu PC con Cloudflare Tunnel, un VPS o Docker con volumen), los requisitos de HTTPS y disco persistente, y cómo hacer copias de seguridad (`npm run backup -w server`).
+EnglishPath está preparada para **Vercel (Hobby) + Neon (Free)**. [docs/DEPLOY.md](docs/DEPLOY.md) explica, paso a paso:
+- cómo crear la base de datos y el proyecto;
+- cómo copiar tus datos;
+- cómo configurar los respaldos diarios cifrados con GitHub Actions.
+
+## Integración con JACR
+
+EnglishPath puede enviar tus métricas de aprendizaje a **JACR**, un sistema personal de seguimiento: tiempo (incluido el tutor de IA), puntajes, niveles, palabras dominadas y errores por categoría. Funciona con eventos firmados (HMAC), reintentos y sin duplicados. Nunca se envían textos, audios ni mensajes. Se conecta desde *Perfil → Conectar con JACR*. El contrato completo está en [docs/INTEGRATION.md](docs/INTEGRATION.md).
 
 Más detalles técnicos en [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
